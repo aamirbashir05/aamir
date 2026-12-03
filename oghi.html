@@ -143,6 +143,18 @@
     </div>
   </div>
 
+  <div id="askBg" style="display:none;position:fixed;inset:0;z-index:300;background:rgba(10,10,12,.55);align-items:flex-end;justify-content:center">
+    <div style="width:100%;max-width:520px;background:#fffdf8;border-radius:18px 18px 0 0;padding:18px 16px 20px;box-shadow:0 -10px 30px rgba(0,0,0,.25)">
+      <div id="askTitle" style="font-weight:800;font-size:18px;color:#2b2620"></div>
+      <div id="askInfo" style="color:#7c7264;font-size:13.5px;margin:6px 0 10px;white-space:pre-line"></div>
+      <div id="askFields"></div>
+      <div style="display:flex;gap:10px;margin-top:12px">
+        <button id="askCancel" style="flex:1;height:48px;border-radius:12px;border:1.5px solid #e2d6c2;background:#fff;font-weight:700;font-size:15px">Cancel</button>
+        <button id="askOk" style="flex:1.6;height:48px;border-radius:12px;border:0;background:linear-gradient(180deg,#f2c27a,#e3a24f);color:#2a1c06;font-weight:800;font-size:16px">Save</button>
+      </div>
+      <button id="askExtra" style="display:none;width:100%;height:44px;margin-top:8px;border-radius:12px;border:1.5px solid #e2d6c2;background:#fff;font-weight:700"></button>
+    </div>
+  </div>
   <div class="toast" id="toast"></div>
 
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
@@ -196,26 +208,56 @@
   const OG_START='2026-04';
   function custStart(c){ let s=(c.ts||'').slice(0,7)||OG_START; pays.forEach(p=>{ if(p.custId===c.id && p.month && p.month<s) s=p.month; }); return s<OG_START?OG_START:s; }
   function dueUpTo(c,upto){ const mo=Number(c.amount)||0; let due=0; if(upto<custStart(c)) return 0; monthRange(custStart(c),upto).forEach(m=>{ const p=payOf(c.id,m); due+=Math.max(0,mo-(p?(Number(p.amount)||0):0)); }); return due; }
+  // prompt() ki jagah page ka apna form (APK / WebView me prompt raqam wapas nahi deta)
+  function askForm(o){
+    return new Promise(resolve=>{
+      const bg=$('#askBg');
+      $('#askTitle').textContent=o.title||''; $('#askInfo').textContent=o.info||''; $('#askInfo').style.display=o.info?'':'none';
+      $('#askFields').innerHTML=o.fields.map((f,i)=>'<label style="display:block;font-size:13px;font-weight:700;color:#5b5040;margin-top:8px">'+esc(f.label)+'</label><input id="askF'+i+'" '+(f.type==='number'?'type="text" inputmode="decimal"':'type="text"')+' value="'+esc(String(f.value==null?'':f.value))+'" autocomplete="off" style="width:100%;height:48px;margin-top:4px;padding:0 12px;border-radius:12px;border:1.5px solid #e2d6c2;font-size:17px">').join('');
+      $('#askOk').textContent=o.okText||'Save';
+      const ex=$('#askExtra'); ex.style.display=o.extraText?'':'none'; ex.textContent=o.extraText||'';
+      const done=r=>{ bg.style.display='none'; $('#askOk').onclick=$('#askCancel').onclick=ex.onclick=null; resolve(r); };
+      $('#askOk').onclick=()=>done({values:o.fields.map((f,i)=>$('#askF'+i).value)});
+      $('#askCancel').onclick=()=>done(null);
+      ex.onclick=()=>done({extra:true});
+      o.fields.forEach((f,i)=>$('#askF'+i).addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); $('#askOk').click(); } }));
+      bg.style.display='flex';
+      setTimeout(()=>{ const f0=$('#askF0'); if(f0){ f0.focus(); try{f0.select();}catch(e){} } },80);
+    });
+  }
+  function num(v){ const s=String(v==null?'':v).replace(/[^\d.]/g,''); return s===''?NaN:parseFloat(s); }
+  function saveP(p, okMsg){
+    toast('⏳ Save ho raha hai…'); let done=false;
+    const t=setTimeout(()=>{ if(!done) toast('⚠️ Save me der ho rahi hai — internet check karein'); },15000);
+    return Promise.resolve(p).then(()=>{ done=true; clearTimeout(t); toast(okMsg); }).catch(e=>{ done=true; clearTimeout(t); toast('⚠️ Save nahi hua: '+((e&&(e.code||e.message))||'error')); });
+  }
   function markPay(c){
     const mo=Number(c.amount)||0;
     const cur = payOf(c.id, curMonth);
     const owed = dueUpTo(c, curMonth);
     const def = owed>0?owed:mo;
-    const v = prompt(c.name+'\n\nKitne paise aaye? (Rs)'+(owed>0?'\nAb tak baqi: Rs '+Math.round(owed):'')+'\n• Jitne aaye poore likhein — pehle sab se PURANE baqi mahine bharenge, phir agle\n• Is month clear karna ho to 0 likhein', Math.round(def));
-    if(v===null || v.trim()==='') return;
-    const amt=parseFloat(v);
+    askForm({ title:c.name, info:(owed>0?'Ab tak baqi: Rs '+Math.round(owed).toLocaleString('en-PK')+'\n':'')+'Jitne paise aaye poore likhein — pehle sab se PURANE baqi mahine bharenge, phir agle.',
+      fields:[{label:'Kitne paise aaye? (Rs)',type:'number',value:Math.round(def)}], okText:'✅ Add karein', extraText: cur?('🧹 Is month clear karein'):'' })
+    .then(r=>{ if(!r) return; if(r.extra){ if(cur) saveP(col('oghi_pays').doc(payId(c.id,curMonth)).delete(),'Is month clear'); return; } applyPay(c, r.values[0]); });
+  }
+  function applyPay(c, v){
+    const mo=Number(c.amount)||0; const cur=payOf(c.id,curMonth);
+    if(v==null || String(v).trim()===''){ toast('Raqam likhein'); return; }
+    const amt=num(v);
     if(amt===0){ if(cur) col('oghi_pays').doc(payId(c.id,curMonth)).delete().then(()=>toast('Is month clear')).catch(()=>toast('Nahi hua')); return; }
     if(!isFinite(amt)||amt<0){ toast('Ghalat raqam'); return; }
     if(mo<=0){ toast('Is customer ki monthly 0 hai — pehle ✎ se set karein'); return; }
     let left=amt, m=custStart(c), guard=0, filled=0; const writes=[];
     while(left>0 && guard<120){ const cc=payOf(c.id,m); const pc=cc?(Number(cc.amount)||0):0; const need=mo-pc; if(need>0){ const take=Math.min(left,need); writes.push([m,pc+take]); left-=take; filled++; } m=ymShift(m,1); guard++; }
     if(!writes.length){ toast('Sab mahine already poore'); return; }
-    Promise.all(writes.map(w=>setPay(c.id,w[0],w[1]))).then(()=>toast(filled>1?('✅ '+filled+' mahine me laga diya'):'✅ Add ho gaya')).catch(()=>toast('Nahi hua'));
+    saveP(Promise.all(writes.map(w=>setPay(c.id,w[0],w[1]))), '✅ Save ho gaya — Rs '+Math.round(amt).toLocaleString('en-PK')+(filled>1?(' · '+filled+' mahine'):''));
   }
   function editCust(c){
-    const nm = prompt('Customer ka naam', c.name); if(nm===null) return;
-    const am = prompt('Monthly payment (Rs)', Math.round(c.amount)); if(am===null) return;
-    const a = parseFloat(am);
+    askForm({ title:'Customer badlein', fields:[{label:'Naam',value:c.name},{label:'Monthly payment (Rs)',type:'number',value:Math.round(c.amount)}] })
+    .then(r=>{ if(r && r.values) saveCust(c, r.values[0], r.values[1]); });
+  }
+  function saveCust(c, nm, am){
+    const a = num(am);
     if(!(nm.trim()) || !isFinite(a) || a<0){ toast('Ghalat'); return; }
     col('oghi_custs').doc(c.id).set({ name:nm.trim(), amount:Math.round(a*100)/100, ts:c.ts||new Date().toISOString(), by:'Oghi' }).then(()=>toast('✅ Update')).catch(()=>toast('Nahi hua'));
   }
