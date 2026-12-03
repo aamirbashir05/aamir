@@ -1,5 +1,5 @@
 /* Service worker — offline support for Mera Khata */
-const CACHE = 'altariq-hisaab-v129';
+const CACHE = 'altariq-hisaab-v130';
 const ASSETS = [
   './app.html',
   './view.html',

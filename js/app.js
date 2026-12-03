@@ -1,5 +1,5 @@
 /* app.js — Al Tariq Printers Hisaab (Udhaar Book style) */
-const APP_VERSION = 'v129'; // har update par sw.js ke sath badalta hai
+const APP_VERSION = 'v130'; // har update par sw.js ke sath badalta hai
 
 // PERMANENT Sync ID — hamesha yehi. Kabhi naya random ID generate nahi hota.
 // Aap ke phone aur Abu ke phone, dono par yehi ID chalti hai (khud lag jati hai).
@@ -2072,13 +2072,14 @@ function askForm({ title, info, fields, okText, extraText }) {
   return new Promise(resolve => {
     $('#askTitle').textContent = title || '';
     $('#askInfo').textContent = info || ''; $('#askInfo').style.display = info ? '' : 'none';
-    $('#askFields').innerHTML = fields.map((f, i) => `<div class="field"><label>${esc(f.label)}</label><input id="askF${i}" ${f.type === 'number' ? 'type="number" inputmode="decimal"' : 'type="text"'} autocomplete="off" value="${esc(String(f.value == null ? '' : f.value))}" placeholder="${esc(f.placeholder || '')}"></div>`).join('');
+    $('#askFields').innerHTML = fields.map((f, i) => `<div class="field"><label>${esc(f.label)}</label><input id="askF${i}" ${f.type === 'number' ? 'type="text" inputmode="decimal"' : 'type="text"'} autocomplete="off" value="${esc(String(f.value == null ? '' : f.value))}" placeholder="${esc(f.placeholder || '')}"></div>`).join('');
     $('#askOk').textContent = okText || 'Save';
     const ex = $('#askExtra'); ex.style.display = extraText ? '' : 'none'; ex.textContent = extraText || '';
     const done = r => { closeModal('askModal'); $('#askOk').onclick = $('#askCancel').onclick = ex.onclick = null; resolve(r); };
     $('#askOk').onclick = () => done({ values: fields.map((f, i) => $('#askF' + i).value) });
     $('#askCancel').onclick = () => done(null);
     ex.onclick = () => done({ extra: true });
+    $$('#askFields input').forEach(inp => inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('#askOk').click(); } }));
     openModal('askModal');
     setTimeout(() => { const f0 = $('#askF0'); if (f0) { f0.focus(); try { f0.select(); } catch (e) {} } }, 80);
   });
@@ -2118,7 +2119,7 @@ function ogApplyPay(c, v) {
   const mo = Number(c.amount) || 0;
   const cur = ogPayOf(c.id, ogMonth);
   if (v == null || String(v).trim() === '') { toast('Raqam likhein'); return; }
-  const amt = parseFloat(v);
+  const amt = ogNum(v);
   if (amt === 0) { if (cur) Cloud.oghiDeletePay(c.id, ogMonth).then(() => toast('Is month clear')).catch(() => toast('Nahi hua')); return; }
   if (!isFinite(amt) || amt < 0) { toast('Ghalat raqam'); return; }
   if (mo <= 0) { toast('Is customer ki monthly 0 hai — pehle ✎ se set karein'); return; }
@@ -2127,7 +2128,18 @@ function ogApplyPay(c, v) {
   while (left > 0 && guard < 120) { const cc = ogPayOf(c.id, m); const pc = cc ? (Number(cc.amount) || 0) : 0; const need = mo - pc; if (need > 0) { const take = Math.min(left, need); writes.push([m, pc + take]); left -= take; filled++; } m = ymShift(m, 1); guard++; }
   if (!writes.length) { toast('Sab mahine already poore'); return; }
   const lbl = filled > 1 ? (ymLabel(writes[0][0]) + ' – ' + ymLabel(writes[writes.length - 1][0])) : ymLabel(writes[0][0]);
-  Promise.all(writes.map(w => Cloud.oghiSetPay(c.id, w[0], w[1], 'Aamir'))).then(() => toast('✅ ' + (filled > 1 ? filled + ' mahine: ' : '') + lbl)).catch(() => toast('Nahi hua'));
+  ogSave(Promise.all(writes.map(w => Cloud.oghiSetPay(c.id, w[0], w[1], 'Aamir'))), '✅ Save ho gaya — ' + ogRsT(amt) + ' · ' + (filled > 1 ? filled + ' mahine: ' : '') + lbl);
+}
+// "1,800" / "1800 rs" / " 1800 " sab sahi padho
+function ogNum(v) { const s = String(v == null ? '' : v).replace(/[^\d.]/g, ''); return s === '' ? NaN : parseFloat(s); }
+function ogRsT(n) { return 'Rs ' + Math.round(n).toLocaleString('en-PK'); }
+// Cloud par likhne ka saaf status: foran "save ho raha", server ke jawab par "ho gaya", warna wajah
+function ogSave(p, okMsg) {
+  toast('⏳ Save ho raha hai…');
+  let done = false;
+  const t = setTimeout(() => { if (!done) toast('⚠️ Save me der ho rahi hai — internet check karein'); }, 15000);
+  return Promise.resolve(p).then(() => { done = true; clearTimeout(t); toast(okMsg); return true; })
+    .catch(e => { done = true; clearTimeout(t); toast('⚠️ Save nahi hua: ' + ((e && (e.code || e.message)) || 'error')); return false; });
 }
 function ogEditCust(c) {
   askForm({ title: 'Customer badlein', fields: [{ label: 'Naam', value: c.name }, { label: 'Monthly payment (Rs)', type: 'number', value: Math.round(c.amount) }] }).then(r => {
@@ -2136,9 +2148,9 @@ function ogEditCust(c) {
   });
 }
 function ogSaveCust(c, nm, am) {
-  const a = parseFloat(am);
+  const a = ogNum(am);
   if (!nm.trim() || !isFinite(a) || a < 0) { toast('Ghalat'); return; }
-  Cloud.oghiUpdateCust(c.id, nm.trim(), a, 'Aamir').then(() => toast('✅ Update')).catch(() => toast('Nahi hua'));
+  ogSave(Cloud.oghiUpdateCust(c.id, nm.trim(), a, 'Aamir'), '✅ Update ho gaya');
 }
 // Delete: popup (confirm) ki jagah button khud "Pakka?" ban jata hai — doosre tap par hat jata
 // hai (APK me popup na chale to bhi kaam kare, aur ghalti se aik tap par delete na ho).
