@@ -190,7 +190,7 @@
   .chip2.others { background:#eef2ff; border-color:#c7d2fe; color:#3730a3; }
   .chip2.others.on { background:linear-gradient(145deg,#4f46e5,#3730a3); color:#fff; border-color:transparent; }
 
-  .toast { position:fixed; bottom:100px; left:50%; transform:translateX(-50%); background:#0d4f3c; color:#fff; padding:12px 20px; border-radius:14px; font-weight:700; font-size:14px; z-index:200; box-shadow:0 10px 30px rgba(0,0,0,0.3); opacity:0; transition:opacity .2s; max-width:90%; text-align:center; }
+  .toast { position:fixed; bottom:100px; left:50%; transform:translateX(-50%); background:#0d4f3c; color:#fff; padding:12px 20px; border-radius:14px; font-weight:700; font-size:14px; z-index:200; box-shadow:0 10px 30px rgba(0,0,0,0.3); opacity:0; transition:opacity .2s; max-width:90%; text-align:center; pointer-events:none; }
   .toast.show { opacity:1; }
 </style>
 </head>
@@ -361,6 +361,19 @@
     <div class="fg"><label>Naam</label><input id="m-name" type="text" placeholder="Member ka naam"></div>
     <div class="fg"><label>Mahana Raqam (optional)</label><input id="m-amount" type="tel" placeholder="0"></div>
     <button class="save-btn" onclick="saveMember()">Add Karein</button>
+  </div>
+</div>
+
+<!-- MEMBER OPTIONS MODAL -->
+<div id="modal-mopts" class="modal hidden">
+  <div class="sheet">
+    <button class="close-x" onclick="closeModal('modal-mopts')">✕</button>
+    <h3 id="mo-name">Member</h3>
+    <div id="mo-info" style="color:#6b7280;font-size:13.5px;margin:8px 0 16px;line-height:1.5;"></div>
+    <div class="fg"><label>Naam theek karein (edit)</label><input id="mo-edit-name" type="text" placeholder="Member ka naam"></div>
+    <button class="save-btn" onclick="renameMember()">💾 Naam Save Karein</button>
+    <button class="save-btn" style="background:linear-gradient(145deg,#ef4444,#c81e1e);box-shadow:0 10px 22px rgba(220,38,38,0.35);margin-top:10px;" onclick="deleteMember()">🗑️ Is Member ko Delete Karein</button>
+    <button class="ghost-btn" onclick="closeModal('modal-mopts')">Rehne Dein</button>
   </div>
 </div>
 
@@ -541,7 +554,7 @@ function renderMembers(){
       return;
     }
     denom++; if(paid)paidN++;
-    h+=`<div class="mcell ${paid?'paid':'pend'}"><div class="nm">${esc(mem.name)}</div>
+    h+=`<div class="mcell ${paid?'paid':'pend'}" style="cursor:pointer" onclick="openMemberOpts('${mem.id}')"><div class="nm">${esc(mem.name)}</div>
       <div class="st">${paid? '✓ '+money(p) : '⏳ Pending'}</div></div>`; });
   h+=othersHtml;
   $('mem-grid').innerHTML= (DATA.members.length? h : '<div style="grid-column:1/3;text-align:center;color:#9ca3af;padding:16px;">Koi member nahi.</div>');
@@ -639,6 +652,33 @@ function saveMember(){
   const name=$('m-name').value.trim(); const amount=parseFloat($('m-amount').value)||0;
   if(name===''){ toast('Naam likhein'); return; }
   DATA.members.push({ id:uid(), name, amount }); saveData(); closeModal('modal-member'); toast('Member add ho gaya ✓'); renderMembers();
+}
+
+/* ---------- member options: rename / delete ---------- */
+let moMemberId=null;
+function openMemberOpts(id){
+  const mem=DATA.members.find(x=>x.id===id); if(!mem) return;
+  moMemberId=id;
+  $('mo-name').textContent=mem.name;
+  $('mo-edit-name').value=mem.name;
+  const n=DATA.txns.filter(t=>t.memberId===id).length;
+  $('mo-info').innerHTML = n
+    ? ('Is member ki <b>'+n+'</b> entries hain. Delete karne par member list se hat jayega, lekin woh entries hisaab mein rahengi (<b>"Doosri Entries"</b> mein).')
+    : 'Is member ki koi entry nahi.';
+  openModal('modal-mopts');
+}
+function renameMember(){
+  const mem=DATA.members.find(x=>x.id===moMemberId); if(!mem) return;
+  const nm=$('mo-edit-name').value.trim();
+  if(nm===''){ toast('Naam likhein'); return; }
+  mem.name=nm; saveData(); closeModal('modal-mopts'); toast('Naam update ho gaya ✓'); renderMembers();
+}
+function deleteMember(){
+  const mem=DATA.members.find(x=>x.id===moMemberId); if(!mem) return;
+  if(isOthers(mem)){ toast('"Others" delete nahi hota'); return; }
+  if(!confirm('"'+mem.name+'" ko members se delete karein?')) return;
+  DATA.members=DATA.members.filter(x=>x.id!==moMemberId);
+  saveData(); closeModal('modal-mopts'); toast('Member delete ho gaya'); renderMembers();
 }
 
 /* ---------- history / delete ---------- */
