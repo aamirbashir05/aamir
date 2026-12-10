@@ -26,7 +26,18 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: '.'
+      # GitHub kabhi kabhi upload ke foran baad artifact "nahi mila" keh deta hai (waqti ghalti).
+      # Is liye: thora ruk kar deploy, fail ho to 30s baad khud aik dafa dobara.
+      - run: sleep 8
       - id: deployment
         uses: actions/deploy-pages@v4
+        continue-on-error: true
         with:
-          timeout: 1800000   # 30 min — GitHub Pages queue slow ho to bhi ruk kar wait kare (10-min default se fail na ho)
+          timeout: 600000
+      - if: steps.deployment.outcome == 'failure'
+        run: sleep 30
+      - id: deployment2
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@v4
+        with:
+          timeout: 600000
