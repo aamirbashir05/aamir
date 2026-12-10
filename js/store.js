@@ -137,7 +137,17 @@ const Store = (() => {
   }
   const saveCbs = [];
   function onSave(cb) { saveCbs.push(cb); }
-  function save() { persist(true); saveCbs.forEach(cb => { try { cb(); } catch (e) {} }); }
+  let _batch = 0, _batchDirty = false;
+  function save() {
+    if (_batch) { _batchDirty = true; return; }
+    persist(true); saveCbs.forEach(cb => { try { cb(); } catch (e) {} });
+  }
+  // Kai tabdeeliyan aik saath (bulk entries): beech me save rok kar aakhir me AIK dafa save.
+  function batch(fn) {
+    _batch++;
+    try { return fn(); }
+    finally { _batch--; if (!_batch && _batchDirty) { _batchDirty = false; save(); } }
+  }
 
   function getData() { return data; }
   function replaceAll(d) { data = migrate(d); persist(false); }
@@ -190,7 +200,12 @@ const Store = (() => {
   function pruneDead(list, dead) {
     if (!Object.keys(dead).length) return list || [];
     return (list || []).filter(p => { if (dead[p.id]) { _mergeChg = true; return false; } return true; }).map(p => {
-      const nt = (p.txns || []).filter(t => !dead[t.id]); if (nt.length !== (p.txns || []).length) { p.txns = nt; _mergeChg = true; }
+      const nt = (p.txns || []).filter(t => !dead[t.id]);
+      if (nt.length !== (p.txns || []).length) {
+        let v = Number(p.m) || 0;
+        (p.txns || []).forEach(t => { if (dead[t.id]) v = Math.max(v, Number(dead[t.id]) || 0, (Number(t.m) || 0) + 1); });
+        p.m = v; p.txns = nt; _mergeChg = true;
+      }
       const nq = (p.quotes || []).filter(q => !dead[q.id]); if (nq.length !== (p.quotes || []).length) { p.quotes = nq; _mergeChg = true; }
       return p;
     });
@@ -376,6 +391,7 @@ const Store = (() => {
     // tid: automation (inbox) ke liye tay-shuda id — do phone ek hi inbox entry par
     // alag id na banayein (warna duplicate). Agar wahi id pehle se hai to dobara na daalo.
     if (tid && p.txns.some(x => x.id === tid)) return p.txns.find(x => x.id === tid);
+    if (tid && data.deletedIds && data.deletedIds[tid]) return null; // ye entry delete ki ja chuki — wapas na aaye
     const t = { id: tid || uid(), amount: Math.round(Number(amount) * 100) / 100, type, note: (note || '').trim(), date: date || new Date().toISOString(), img: img || '', m: Date.now() };
     p.txns.push(t); p.txns.sort((a, b) => new Date(a.date) - new Date(b.date)); save(); return t;
   }
@@ -384,7 +400,9 @@ const Store = (() => {
     const t = p.txns.find(x => x.id === txnId); if (t && t.img) delImage(t.img);
     markDeleted(txnId); // tombstone — doosre phone se dobara wapas na aaye
     p.txns = p.txns.filter(x => x.id !== txnId);
-    p.m = Date.now(); // party ka version barhao (link par purana data overwrite na ho)
+    // party ka version barhao (link par purana data overwrite na ho) — tombstone wala hi waqt,
+    // taake doosre phone par (pruneDead) bhi bilkul yehi version bane
+    p.m = Math.max(Number(p.m) || 0, data.deletedIds[txnId] || Date.now());
     save();
   }
   function updatePartyTxn(kind, id, txnId, patch) {
@@ -485,7 +503,7 @@ const Store = (() => {
   }
 
   return {
-    init, save, onSave, getData, replaceAll, mergeRemote,
+    init, save, batch, onSave, getData, replaceAll, mergeRemote,
     getShop, setShop,
     getParties, getParty, addParty, updateParty, deleteParty, addPartyTxn, deletePartyTxn, updatePartyTxn,
     ensureShareId,

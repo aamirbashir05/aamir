@@ -153,8 +153,9 @@
       (dl||[]).forEach(p=>{
         if(!by[p.id]) by[p.id]={id:p.id,name:p.name,phone:p.phone,shareId:p.shareId,txns:[]};
         else { if(p.name) by[p.id].name=p.name; if(p.phone!=null) by[p.id].phone=p.phone; }
-        const have=new Set(by[p.id].txns.map(t=>t.id));
-        (p.txns||[]).forEach(t=>{ if(!have.has(t.id)){ by[p.id].txns.push(t); have.add(t.id);} });
+        // delta me nayi entries + EDIT hui entries (naya 'm') — edit ho to purani ki jagah nayi
+        const tx=by[p.id].txns; const idx=new Map(tx.map((t,i)=>[t.id,i]));
+        (p.txns||[]).forEach(t=>{ const i=idx.get(t.id); if(i==null){ idx.set(t.id,tx.length); tx.push(t); } else if((t.m||0)>(tx[i].m||0)) tx[i]=t; });
       });
       return Object.values(by).filter(p=>!dead[p.id]).map(p=>{ p.txns=(p.txns||[]).filter(t=>!dead[t.id]); return p; });
     };

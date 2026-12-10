@@ -1,5 +1,5 @@
 /* app.js — Al Tariq Printers Hisaab (Udhaar Book style) */
-const APP_VERSION = 'v130'; // har update par sw.js ke sath badalta hai
+const APP_VERSION = 'v131'; // har update par sw.js ke sath badalta hai
 
 // PERMANENT Sync ID — hamesha yehi. Kabhi naya random ID generate nahi hota.
 // Aap ke phone aur Abu ke phone, dono par yehi ID chalti hai (khud lag jati hai).
@@ -278,13 +278,13 @@ function renderOvPanel() {
     if (di) di.addEventListener('change', e => { ovDateFilter = e.target.value; renderOvPanel(); });
   }
   // "Aaj ki entries" me har entry ke aage 💬 — foran WhatsApp bhejein
-  $$('#ovPanel .t-wa').forEach(btn => btn.addEventListener('click', ev => {
+  $$('#ovPanel .t-wa').forEach(btn => btn.addEventListener('click', async ev => {
     ev.stopPropagation();
     const parts = (btn.dataset.wa || '').split('|'), cid = parts[0], tid = parts[1];
     const c = Store.getCustomer(cid); if (!c) return;
     const t = (c.txns || []).find(x => x.id === tid); if (!t) return;
     const phone = intlPhone(c.phone); if (!phone) { toast('Is customer ka number nahi'); return; }
-    ensurePublished(c).catch(() => {});
+    try { await ensurePublished(c, 2500); } catch (e) {}   // link pehle taaza, phir WhatsApp
     waOpen(phone, entryMessage(c, { amount: t.amount, type: t.type, note: t.note || '' }));
     btn.classList.add('done');
   }));
@@ -376,7 +376,7 @@ function sendReminder(custId) {
   let link;
   if (Cloud.isReady()) { const tok = c.shareId || Store.ensureShareId('customer', c.id); link = shareBase() + '/view.html?id=' + tok; }
   else link = buildViewerLink(c);
-  try { republishIfShared(Store.getCustomer(custId)); } catch (e) {}
+  try { ensurePublished(Store.getCustomer(custId), 0); } catch (e) {} // link purana ho to foran (priority) update
   const shop = Store.getShop(), b = Store.balanceOf(c);
   const msg = `*${shop.name || 'Al Tariq Printers'}*\nAssalam-o-Alaikum ${c.name},\n\n${sinceLine(c)}Aap ke zimmay *${fmtMoney(b)}* baqaya hai. Baraye meharbani adaigi kar dein.\n\nApna hisaab (PDF) yahan dekhein:\n${link}${payFooter()}`;
   waOpen(phone, msg);
@@ -1267,9 +1267,10 @@ async function bulkSave(rows) {
   const day = bulkDateV || workDate || localDay(new Date());
   const tm = bulkTimeV ? bulkTimeV + ':00' : new Date().toTimeString().slice(0, 8);
   const iso = new Date(day + 'T' + tm).toISOString();
-  await Store.forceSnapshot('pre-bulk'); // safety net — bulk se pehle backup
+  try { Store.forceSnapshot('pre-bulk').catch(() => {}); } catch (e) {} // safety net (copy foran ban jati hai; likhne ka intezaar nahi)
   const done = [];
-  for (const r of rows) {
+  // batch: saari entries ke baad AIK dafa save (pehle har entry par poora data dobara likha jata tha)
+  Store.batch(() => { for (const r of rows) {
     const c = Store.getCustomer(r.custId); if (!c) continue;
     const rt = r.type || bulkType;
     const tx = { amount: r.amount, type: rt, note: r.detail || '', date: iso };
@@ -1279,7 +1280,7 @@ async function bulkSave(rows) {
     // Muzammil ke inbox doc consume: server se delete + review list se hatao
     if (r.inboxIds && r.inboxIds.length) r.inboxIds.forEach(id => { try { Cloud.inboxDone && Cloud.inboxDone(id); } catch (e) {} pendingInbox = pendingInbox.filter(p => p.id !== id); });
     done.push({ cust: c, amount: r.amount, detail: r.detail || '', type: rt });
-  }
+  } });
   bulkFromInbox = false; refreshInboxBanner();
   toast('✅ ' + done.length + ' entries save ho gayin');
   if (activeNav === 'accounts') renderAccounts();
@@ -1305,15 +1306,21 @@ async function showBulkSendList(done) {
   html += `<button class="cancel" id="bulkDone" style="width:100%;margin-top:10px">Ho gaya — band karein</button>`;
   const res = $('#bulkResult'); res.innerHTML = html;
   const sent = new Set();
-  const sendOne = i => {
+  let sending = false;
+  const sendOne = async i => {
+    if (sending) return;                       // link update ke doran dobara tap se koi skip na ho
     const d = withPhone[i]; const btn = $(`#bulkResult .bwa[data-i="${i}"]`);
     const c = Store.getCustomer(d.cust.id); if (!c) { sent.add(i); return; }
     const phone = intlPhone(c.phone);
     const msg = entryMessage(c, { amount: d.amount, type: d.type || bulkType, note: d.detail || '' });
-    ensurePublished(c).catch(() => {});
+    sending = true;
     sent.add(i);
     if (btn) { btn.textContent = '✓ Bhej diya'; btn.classList.add('done'); }
     updAuto();
+    // PEHLE is customer ka link taaza (zyada se zyada 2.5s), PHIR WhatsApp — taake customer
+    // link foran khole to nayi entry nazar aaye
+    try { await ensurePublished(c, 2500); } catch (e) {}
+    sending = false;
     waOpen(phone, msg);
   };
   const nextIdx = () => withPhone.findIndex((_, i) => !sent.has(i));
@@ -1375,14 +1382,28 @@ function shareLinkFor(party) {
   }
   return buildViewerLink(party);
 }
-// Customer ko link dene se PEHLE data cloud par likh do, aur likhne ka intezaar karo.
-// Agar internet slow/off ho to zyada se zyada 5s ruko, phir bhi WhatsApp khol do.
-async function ensurePublished(party) {
-  if (!party || !Cloud.isReady()) return;
-  const token = Store.ensureShareId(currentKind, party.id);
-  const timeout = new Promise(res => setTimeout(res, 5000));
-  try { await Promise.race([Cloud.publishShare(token, sharePayload(party), partyVer(party)), timeout]); }
-  catch (e) { console.warn('publish', e); }
+// Customer ko link dene se PEHLE us ka link taaza karo: is customer ko qataar me SAB SE AAGE
+// laga kar (seedha/fast) publish karo aur waitMs tak intezaar karo (default 5s; 0 = sirf shuru
+// karo). Link pehle se taaza ho to kuch upload nahi hota — foran wapas.
+async function ensurePublished(party, waitMs) {
+  if (!party || !Cloud.isReady()) return false;
+  const kind = Store.getSuppliers().some(x => x.id === party.id) ? 'supplier' : 'customer';
+  const id = party.shareId || Store.ensureShareId(kind, party.id);
+  party = linkParty(id) || party;
+  if (pubSigs[id] === partySig(party) && !pendingShares.has(id)) return true; // pehle se taaza
+  linkEnqueue(id, { front: true, fast: true });
+  const lim = waitMs == null ? 5000 : waitMs, t0 = Date.now();
+  if (lim <= 0) return false;
+  const slow = setTimeout(() => toast('⏳ Link update ho raha hai…'), 700);
+  try {
+    while (pendingShares.has(id) && Date.now() - t0 < lim) {
+      // qataar ke slots bhare hon to bhi is customer ko foran alag se chalao (priority)
+      const job = linkQ.active.get(id) || (linkOnline() && !linkQ.cool.has(id) ? linkRun(id) : null);
+      if (!job) break;
+      await Promise.race([job, new Promise(res => setTimeout(res, Math.max(0, lim - (Date.now() - t0))))]);
+    }
+  } finally { clearTimeout(slow); }
+  return !pendingShares.has(id);
 }
 // Shared customers jinki PDF link update honi hai. Agar abhi net/cloud na ho to
 // yaad rakho aur baad me (net aane par ya backup hone par) khud update kar do.
@@ -1410,27 +1431,79 @@ function partyVer(c) {
   return v;
 }
 function markPublished(sid, c) { pubSigs[sid] = partySig(c); try { localStorage.setItem(PUB_SIG_KEY, JSON.stringify(pubSigs)); } catch (e) {} }
+function savePubSigs() { try { localStorage.setItem(PUB_SIG_KEY, JSON.stringify(pubSigs)); } catch (e) {} }
+/* ===== LINK QUEUE =====
+   Har link-update pehle "pending" me LIKHA jata hai (app band/background ho jaye to bhi yaad
+   rahe), phir qataar se publish hota hai: aik waqt me LINK_PAR, jis customer ko abhi message
+   ja raha hai wo sab se aage, fail/atak jaye to khud dobara (3s, 6s … 60s). Kamyabi par hi
+   pending se nikalta hai. Is se koi link purane data par atka nahi rehta. */
+const LINK_PAR = 3, LINK_TIMEOUT = 25000;
+const linkQ = { active: new Map(), order: [], fast: new Set(), cool: new Set(), fails: 0, timer: null };
+function linkParty(id) { return [...Store.getCustomers(), ...Store.getSuppliers()].find(x => x.shareId === id) || null; }
+function linkOnline() { return !!(Cloud.isReady && Cloud.isReady()) && (typeof navigator === 'undefined' || navigator.onLine !== false); }
+function linkDrop(id) { const i = linkQ.order.indexOf(id); if (i >= 0) linkQ.order.splice(i, 1); }
+function linkEnqueue(id, opts) {
+  if (!id) return;
+  if (!pendingShares.has(id)) { pendingShares.add(id); savePendingShares(); }
+  linkDrop(id);
+  if (opts && opts.front) linkQ.order.unshift(id); else linkQ.order.push(id);
+  if (opts && opts.fast) linkQ.fast.add(id);
+  if (!(opts && opts.noKick)) linkKick();
+}
+function linkKick() {
+  if (!linkOnline()) return;
+  while (linkQ.active.size < LINK_PAR) {
+    const free = x => !linkQ.active.has(x) && !linkQ.cool.has(x) && pendingShares.has(x);
+    const id = linkQ.order.find(free) || [...pendingShares].find(free);
+    if (!id) break;
+    linkRun(id);
+  }
+}
+function linkRun(id) {
+  const p = linkParty(id);
+  if (!p) { pendingShares.delete(id); savePendingShares(); linkDrop(id); return Promise.resolve(true); }
+  const sig = partySig(p), fast = linkQ.fast.has(id); linkQ.fast.delete(id);
+  let pub; try { pub = Promise.resolve(Cloud.publishShare(id, sharePayload(p), partyVer(p), { fast })).catch(() => false); } catch (e) { pub = Promise.resolve(false); }
+  const job = Promise.race([pub, new Promise(res => setTimeout(() => res(false), LINK_TIMEOUT))]).then(ok => {
+    linkQ.active.delete(id);
+    if (ok === true) {
+      linkQ.fails = 0;
+      pubSigs[id] = sig; savePubSigs();
+      const cur = linkParty(id);
+      if (!cur || partySig(cur) === sig) { pendingShares.delete(id); savePendingShares(); linkDrop(id); }
+      else linkQ.fast.add(id);                       // publish ke doran data badal gaya -> dobara
+    } else {
+      linkQ.fails++; linkQ.cool.add(id); if (fast) linkQ.fast.add(id);
+      clearTimeout(linkQ.timer);
+      linkQ.timer = setTimeout(() => { linkQ.cool.clear(); linkKick(); }, Math.min(60000, 3000 * Math.pow(2, Math.min(linkQ.fails, 5) - 1)));
+    }
+    linkKick();
+    return ok === true;
+  });
+  linkQ.active.set(id, job);
+  return job;
+}
+function linksBusy() { return linkQ.active.size > 0 || pendingShares.size > 0; }
 let healT = null;
+// Jin customers ka data aakhri publish se mukhtalif hai (sync se aayi entry waghera) unhe qataar me daalo
 function healLinks() {
   clearTimeout(healT);
   healT = setTimeout(() => {
     if (!Cloud.isReady || !Cloud.isReady()) return;
     let n = 0;
     [...Store.getCustomers(), ...Store.getSuppliers()].forEach(c => {
-      if (c.shareId && pubSigs[c.shareId] !== partySig(c) && !pendingShares.has(c.shareId)) { pendingShares.add(c.shareId); n++; }
+      if (c.shareId && pubSigs[c.shareId] !== partySig(c) && !pendingShares.has(c.shareId)) { pendingShares.add(c.shareId); linkQ.order.push(c.shareId); n++; }
     });
-    if (n) { savePendingShares(); flushShares(); }
-  }, 4000);
+    if (n) savePendingShares();
+    linkKick();
+  }, 2500);
 }
+// Is phone par kisi customer me tabdeeli hui -> us ka link foran (fast) qataar me
 function republishIfShared(party) {
   if (!party || !party.shareId) return;
   Store.recordShareToken(party.name, party.shareId); // token permanently yaad rakho
-  if (Cloud.isReady() && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-    const sig = partySig(party);
-    Cloud.publishShare(party.shareId, sharePayload(party), partyVer(party)).then(ok => { if (!ok) { pendingShares.add(party.shareId); savePendingShares(); } else { pubSigs[party.shareId] = sig; try { localStorage.setItem(PUB_SIG_KEY, JSON.stringify(pubSigs)); } catch (e) {} } });
-  } else {
-    pendingShares.add(party.shareId); savePendingShares(); // baad me update hogi
-  }
+  if (pubSigs[party.shareId] === partySig(party) && !pendingShares.has(party.shareId)) return; // kuch badla hi nahi
+  linkEnqueue(party.shareId, { fast: true });
 }
 // Sab bheje gaye links ko ek saath naye data se update karo
 async function republishAllShared() {
@@ -1445,19 +1518,11 @@ async function republishAllShared() {
   }
   toast('✅ ' + done + '/' + all.length + ' links update ho gaye');
 }
-function flushShares() {
-  if (!pendingShares.size || !Cloud.isReady() || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
-  const all = [...Store.getCustomers(), ...Store.getSuppliers()];
-  [...pendingShares].forEach(id => {
-    const p = all.find(x => x.shareId === id);
-    if (!p) { pendingShares.delete(id); savePendingShares(); return; }
-    const sig = partySig(p);
-    Cloud.publishShare(id, sharePayload(p), partyVer(p)).then(ok => { if (ok) { pendingShares.delete(id); savePendingShares(); pubSigs[id] = sig; try { localStorage.setItem(PUB_SIG_KEY, JSON.stringify(pubSigs)); } catch (e) {} } });
-  });
-}
+function flushShares() { linkQ.cool.clear(); linkKick(); }
 if (typeof window !== 'undefined') {
   window.addEventListener('online', flushShares);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) flushShares(); });
+  setInterval(() => { if (pendingShares.size && !document.hidden) linkKick(); }, 30000); // safety net
 }
 // Aakhri payment (credit) ke BAAD jo saman (debit) aaya us ka total
 function sinceLastPay(c) {
@@ -1494,7 +1559,7 @@ async function sendEntryNotification(custId, entry, preWin) {
   const phone = intlPhone(c.phone);
   if (!phone) { if (preWin) preWin.close(); toast('WhatsApp nahi khula — is customer ka number add karein'); return; }
   const msg = entryMessage(c, entry); // link sync ban jaata hai (token ensure ho jaata hai)
-  ensurePublished(c).catch(() => {}); // share doc BACKGROUND me publish — WhatsApp foran khulega
+  try { await ensurePublished(c, 2500); } catch (e) {} // link PEHLE taaza (max 2.5s), phir WhatsApp
   const endpoint = (Store.getShop().waEndpoint || '').trim();
   if (endpoint) {
     if (preWin) preWin.close();
@@ -1828,6 +1893,7 @@ function setupAutoUpdate() {
         localStorage.setItem('altariq_reshare_v1', '1');
       }
     } catch (e) {}
+    try { Cloud.setBusy && Cloud.setBusy(linksBusy); } catch (e) {} // links pehle, bara backup baad me
     flushShares(); // app khulte hi: koi baqi link-update (pichli dafa net na hone se) ab bhej do
     healLinks();   // jo link data se peeche hain (kisi bhi wajah se) unhe taaza karo
     try { Store.onSave(healLinks); } catch (e) {}
@@ -1898,6 +1964,9 @@ function applyCashToLedger(list) {
     // alias wali payment ka purana customer delete ho chuka tha (tid tombstoned) — nayi id se wapas
     if (alias && Store.isDeleted(tid)) tid = 'cbr_' + e.id;
     if ((c.txns || []).some(x => x.id === tid)) return; // pehle se dala hua
+    // ye payment hisaab se jaan boojh kar DELETE ki gayi thi — dobara mat daalo (pehle har dafa
+    // wapas aa kar link me ghalat dikhti thi aur har dafa poora backup chalta tha)
+    if (Store.isDeleted(tid)) return;
     const label = (e.method === 'easypaisa' ? 'Easypaisa' : 'Cash') + ' payment' + (e.by ? ' (' + e.by + ')' : '') + (e.note ? ' — ' + e.note : '');
     Store.addPartyTxn('customer', c.id, { amount: e.amount, type: 'credit', note: label, date: e.ts || new Date().toISOString(), tid });
     try { republishIfShared(c); } catch (er) {}

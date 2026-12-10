@@ -17,8 +17,17 @@ const Cloud = (() => {
   // Oghi Garri (Atif): alag hisab — customers + monthly payments + driver payout
   let oghiCb = null, oghiCustUnsub = null, oghiPayUnsub = null, oghiDrvUnsub = null;
   let oghiCustData = [], oghiPayData = [], oghiDrvData = [];
-  let fullPushedIds = new Set(); // aakhri POORE push me jo ids gayi thi
-  let lastDelStr = '';           // aakhri delete-list jo delta me bheji
+  // CLOUD BASE me kya hai: id -> m (txn/quote), 'P:'+id -> m (party). Jo is me nahi (ya
+  // yahan naya/edit hua) wo "unpushed" hai aur chhote DELTA me jata hai.
+  let fullPushed = new Map();
+  let baseDel = new Set();       // tombstones jo cloud base me pohanch chuke
+  let lastDeltaJson = '';        // aakhri delta jo server ne qabool kiya (dobara wahi na bhejo)
+  let deltaBusy = false, deltaAgain = false, deltaFails = 0, deltaRetryT = null;
+  let fullRunning = false, fullFails = 0, fullDeferSince = 0, busyFn = null, pullingRev = '';
+  // POORA backup (1.7MB+) har entry par NAHI: sirf jab delta bara ho jaye, settings badlein,
+  // ya aakhri poore backup ko FULL_MAX_AGE ho jaye. Beech me har entry chhote delta se mehfooz.
+  const FULL_AFTER_N = 80, FULL_MAX_AGE = 60 * 60000, DELTA_MAX_BYTES = 250000;
+  const LFKEY = 'altariq_lastfull', MKEY = 'altariq_metasig';
   const CHUNK = 700000; // base64 chars per chunk doc (Firestore 1 MiB limit ke neeche)
   function setStatus(s) { if (s === status) return; status = s; if (onStatusCb) { try { onStatusCb(s); } catch (e) {} } }
 
@@ -117,7 +126,7 @@ const Cloud = (() => {
   // Agar local data cloud par bheje gaye se mukhtalif hai to push karo (unpushed entries mehfooz)
   function pushIfNeeded() {
     if (!docRef || !syncOn) return;
-    try { if (dataSig() !== localStorage.getItem(PSIG)) schedulePush(); } catch (e) {}
+    try { clearTimeout(deltaT); pushDelta(); planFull(); } catch (e) {}
   }
 
   // Clean rebuild: sirf LEDGER (customers/suppliers/items) replace karo — har device
@@ -145,12 +154,22 @@ const Cloud = (() => {
   // duplicate data saaf ho jaye. Bara data gzip me store hota hai.
   async function pull(sd, capture) {
     if (!sd) return false;
+    // Ye version pehle hi mila chuke (apna hi backup, ya resume par wahi purana) -> 1.7MB
+    // dobara download/parse NA karo. (Naya fullReset marker ho to zaroor chalao.)
+    const rv = sd.rev || sd.updatedAt || '';
+    const newReset = !!(sd.fullReset && String(sd.fullReset) !== getResetMarker());
+    if (!capture && rv && !newReset && (rv === baseRev || rv === pullingRev)) return false;
+    pullingRev = rv;
+    try { return await pullInner(sd, capture); } finally { if (pullingRev === rv) pullingRev = ''; }
+  }
+  async function pullInner(sd, capture) {
     let json = null;
+    const rdb = shareDb || db; // chunks seedha server se (700KB docs ko local cache me likhna slow tha)
     try {
       if (sd.chunks && sd.chunks > 0) {           // bara data — kai docs me
         let b64 = '';
         for (let i = 0; i < sd.chunks; i++) {
-          const cs = await db.collection('khatas').doc(curSyncId + '_c' + i).get();
+          const cs = await rdb.collection('khatas').doc(curSyncId + '_c' + i).get();
           if (!cs.exists) return false;
           b64 += (cs.data().part || '');
         }
@@ -162,17 +181,10 @@ const Cloud = (() => {
     let rd; try { rd = JSON.parse(json); } catch (e) { return false; }
     baseRev = sd.rev || sd.updatedAt || baseRev; // cloud ka ye version hum ne dekh liya
 
-    // startup: cloud me jo pehle se hai wahi "base" hai — is se aage ki (aur band app
-    // ke doran ki) entries chhote delta me foran jayengi, na ke bara snapshot ka intezaar.
-    if (capture) {
-      fullPushedIds = new Set();
-      const add = list => (list || []).forEach(p => {
-        (p.txns || []).forEach(t => fullPushedIds.add(t.id));
-        (p.quotes || []).forEach(q => fullPushedIds.add(q.id));
-      });
-      add(rd.customers); add(rd.suppliers);
-      lastDelStr = JSON.stringify(rd.deletedIds || {});
-    }
+    // cloud base me jo hai wahi "pushed" hai — is se aage ki entries chhote delta me jati hain.
+    fullPushed = idMapOf(rd);
+    baseDel = new Set(Object.keys(rd.deletedIds || {}));
+    lastDeltaJson = '';
 
     // one-time clean replace — SIRF jab marker waqai naya ho (durable marker se check)
     if (sd.fullReset && String(sd.fullReset) !== getResetMarker()) {
@@ -186,95 +198,99 @@ const Cloud = (() => {
     }
     let changed = false;
     try { changed = Store.mergeRemote(rd); } catch (e) { console.warn('merge', e); return false; }
-    if (changed) { if (onRemote) onRemote(); schedulePush(); }
-    // SELF-HEAL: is phone par aisi entries hain jo cloud base me NAHI (kisi doosre phone ke
-    // purane backup ne overwrite kar di) -> foran dobara bhejo, warna wo cloud se ghayeb rehti.
-    else if (hasLocalMissing(rd) || hasTombMissing(rd)) schedulePush();
+    if (changed && onRemote) onRemote();
+    // SELF-HEAL: is phone par jo entries/deletes cloud base me NAHI wo delta me (dobara) bhejo.
+    // Doosre phone ka data aane par POORA backup dobara NAHI bhejte (pehle har entry par dono
+    // phone 1.7MB upload+download karte the — isi se links/backup late hote the).
+    if (syncOn) { clearTimeout(deltaT); deltaT = setTimeout(pushDelta, 300); planFull(); }
     return changed;
   }
-  function remoteIds(rd) {
-    const out = [];
-    (rd.customers || []).concat(rd.suppliers || []).forEach(p => { (p.txns || []).forEach(t => out.push(t.id)); (p.quotes || []).forEach(q => out.push(q.id)); });
-    return out;
-  }
-  // is phone par delete hui entries jo cloud base me (tombstone) nahi pohanchi
-  function hasTombMissing(rd) {
-    const r = rd.deletedIds || {}, l = Store.getData().deletedIds || {};
-    for (const k in l) if (!(k in r)) return true;
-    return false;
-  }
-  function hasLocalMissing(rd) {
-    const r = new Set(remoteIds(rd)); const d = Store.getData();
-    return (d.customers || []).concat(d.suppliers || []).some(p => (p.txns || []).some(t => !r.has(t.id)) || (p.quotes || []).some(q => !r.has(q.id)));
-  }
-  /* ---- FAST delta backup ---- */
-  // Aakhri poore push ke baad se jo nayi entries/rates hain unhe jama karo
-  function markAllPushed() {
-    const d = Store.getData();
-    fullPushedIds = new Set();
+  function idMapOf(d) {
+    const mp = new Map();
     const add = list => (list || []).forEach(p => {
-      (p.txns || []).forEach(t => fullPushedIds.add(t.id));
-      (p.quotes || []).forEach(q => fullPushedIds.add(q.id));
+      mp.set('P:' + p.id, Number(p.m) || 0);
+      (p.txns || []).forEach(t => mp.set(t.id, Number(t.m) || 0));
+      (p.quotes || []).forEach(q => mp.set(q.id, Number(q.m) || 0));
     });
     add(d.customers); add(d.suppliers);
-    lastDelStr = JSON.stringify(d.deletedIds || {});
+    return mp;
   }
+  function covered(mp, id, m) { return mp.has(id) && mp.get(id) >= (Number(m) || 0); }
+  function metaSig() { // shop settings + items (ye delta me nahi jate -> badlein to poora backup)
+    try {
+      const d = Store.getData(); const str = JSON.stringify(d.shop || {}) + '|' + JSON.stringify(d.items || []);
+      let h = 5381; for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+      return str.length + ':' + h;
+    } catch (e) { return ''; }
+  }
+  /* ---- FAST delta backup ---- */
+  function markAllPushed() { const d = Store.getData(); fullPushed = idMapOf(d); baseDel = new Set(Object.keys(d.deletedIds || {})); }
+  // Jo cloud base me nahi: nayi entries, EDIT hui entries (m naya), naye/badle customers, naye deletes
   function buildDelta() {
     const d = Store.getData();
     const pick = list => {
       const out = [];
       (list || []).forEach(p => {
-        const nt = (p.txns || []).filter(t => !fullPushedIds.has(t.id));
-        const nq = (p.quotes || []).filter(q => !fullPushedIds.has(q.id));
-        if (nt.length || nq.length) out.push({ id: p.id, name: p.name, phone: p.phone, shareId: p.shareId, txns: nt, quotes: nq });
+        const nt = (p.txns || []).filter(t => !covered(fullPushed, t.id, t.m));
+        const nq = (p.quotes || []).filter(q => !covered(fullPushed, q.id, q.m));
+        if (nt.length || nq.length || !covered(fullPushed, 'P:' + p.id, p.m)) out.push({ id: p.id, name: p.name, phone: p.phone, shareId: p.shareId, m: Number(p.m) || 0, txns: nt, quotes: nq });
       });
       return out;
     };
-    return { v: 1, c: pick(d.customers), s: pick(d.suppliers), del: d.deletedIds || {} };
+    const del = {}; const all = d.deletedIds || {};
+    for (const k in all) if (!baseDel.has(k)) del[k] = all[k];
+    return { v: 1, c: pick(d.customers), s: pick(d.suppliers), del };
   }
-  // Sirf changes ki chhoti si upload. Firestore local persistence write ko FORAN durable
-  // kar deti hai + background me khud server par bhej deti hai — is liye server ke jawab ka
-  // intezaar NAHI karte; user ko turant "backup ho gaya" dikhate hain (slow net par bhi tez).
-  function pushDelta() {
+  function deltaCount(p) { let n = 0; (p.c || []).concat(p.s || []).forEach(x => { n += (x.txns || []).length + (x.quotes || []).length; }); return n; }
+  function deltaEmpty(p) { return !(p.c || []).length && !(p.s || []).length && !Object.keys(p.del || {}).length; }
+  // Chhota delta SEEDHA server par, mojooda delta ke sath MERGE ho kar (dono phone ka jama).
+  // "Backup save ho gaya" sirf tab jab SERVER ne qabool kar liya. Fail -> khud dobara koshish.
+  async function pushDelta(force) {
     if (!deltaRef || !syncOn) return;
+    if (deltaBusy) { deltaAgain = true; return; }
     const payload = buildDelta();
-    const delStr = JSON.stringify(payload.del);
-    if (!payload.c.length && !payload.s.length && delStr === lastDelStr) { setStatus('saved'); return; } // kuch naya nahi — bar clear
-    lastDelStr = delStr;
-    const body = { d: JSON.stringify(payload), updatedAt: new Date().toISOString() };
-    // shareDb (persistence OFF) se SEEDHA server -> doosre phone (Abu) par entry FORAN
-    // pohanch jaye. Pehle db (persistence ON) me delta local-queue me (bade snapshot
-    // writes ke peeche) phas jata tha, is liye Abu ko der se + tukron me milta tha.
-    const dref = (shareDb && curSyncId) ? shareDb.collection('khatas').doc(curSyncId + '_d') : deltaRef;
-    // MERGE (overwrite nahi): delta doc dono phone share karte hain — pehle seedha set karne se
-    // aik phone doosre ki taaza entries/deletes mita deta tha. Ab mojooda delta ke sath jama karo.
-    const mergeWrite = () => (shareDb && dref !== deltaRef)
-      ? shareDb.runTransaction(async tx => {
-          const cur = await tx.get(dref);
-          let p = payload;
-          if (cur.exists) { try { p = mergeDeltaPayload(JSON.parse(cur.data().d || '{}'), payload); } catch (e) {} }
-          tx.set(dref, { d: JSON.stringify(p), updatedAt: new Date().toISOString() });
-        })
-      : dref.set(body);
+    const json = JSON.stringify(payload);
+    if (deltaEmpty(payload) || (force !== true && json === lastDeltaJson)) { if (status === 'pending' || status === 'error' || status === 'offline') setStatus('saved'); return; }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) { setStatus('offline'); return; }
+    deltaBusy = true; clearTimeout(deltaRetryT);
     try {
-      mergeWrite().catch(e => {
-        // direct-to-server fail (shayad abhi offline) -> persistence-on se queue kar do
-        // (net aate hi khud chala jayega); 12s wala poora snapshot bhi cover karta hai.
-        if (dref !== deltaRef && deltaRef) { try { deltaRef.set(body).catch(() => {}); } catch (_) {} }
-        console.warn('delta', e);
-      });
-    } catch (e) { console.warn('delta', e); }
-    setStatus('saved'); // seedha server par ja raha — foran "ho gaya"
+      const body = { d: json, updatedAt: new Date().toISOString() };
+      const write = (shareDb && curSyncId)
+        ? shareDb.runTransaction(async tx => {
+            const dref = shareDb.collection('khatas').doc(curSyncId + '_d');
+            const cur = await tx.get(dref);
+            let pl = payload;
+            if (cur.exists) { try { pl = mergeDeltaPayload(JSON.parse(cur.data().d || '{}'), payload); } catch (e) {} }
+            tx.set(dref, { d: JSON.stringify(pl), updatedAt: new Date().toISOString() });
+          })
+        : deltaRef.set(body);
+      const r = await Promise.race([write.then(() => 'ok'), new Promise(res => setTimeout(() => res('timeout'), 30000))]);
+      if (r !== 'ok') throw new Error('delta timeout');
+      lastDeltaJson = json; deltaFails = 0;
+      setStatus('saved');
+    } catch (e) {
+      console.warn('delta', e); deltaFails++;
+      setStatus((typeof navigator !== 'undefined' && navigator.onLine === false) ? 'offline' : 'error');
+      deltaRetryT = setTimeout(() => pushDelta(true), Math.min(60000, 4000 * Math.pow(2, Math.min(deltaFails, 5) - 1)));
+    } finally {
+      deltaBusy = false;
+      if (deltaAgain) { deltaAgain = false; pushDelta(); }
+    }
   }
 
+  // Do delta jama karo: same id par jis ka 'm' (edit time) naya ho wo jeete
   function mergeDeltaPayload(a, b) {
+    const mi = (dst, src) => {
+      const idx = new Map(dst.map((t, i) => [t.id, i]));
+      (src || []).forEach(t => { const i = idx.get(t.id); if (i == null) { idx.set(t.id, dst.length); dst.push(t); } else if ((Number(t.m) || 0) > (Number(dst[i].m) || 0)) dst[i] = t; });
+    };
     const ml = (x, y) => {
       const m = new Map();
       (x || []).concat(y || []).forEach(p => {
         const o = m.get(p.id);
-        if (!o) { m.set(p.id, { id: p.id, name: p.name, phone: p.phone, shareId: p.shareId, txns: (p.txns || []).slice(), quotes: (p.quotes || []).slice() }); return; }
-        const ids = new Set(o.txns.map(t => t.id)); (p.txns || []).forEach(t => { if (!ids.has(t.id)) o.txns.push(t); });
-        const qids = new Set(o.quotes.map(q => q.id)); (p.quotes || []).forEach(q => { if (!qids.has(q.id)) o.quotes.push(q); });
+        if (!o) { m.set(p.id, { id: p.id, name: p.name, phone: p.phone, shareId: p.shareId, m: Number(p.m) || 0, txns: (p.txns || []).slice(), quotes: (p.quotes || []).slice() }); return; }
+        mi(o.txns, p.txns); mi(o.quotes, p.quotes);
+        if ((Number(p.m) || 0) > o.m) { o.m = Number(p.m) || 0; if (p.name) o.name = p.name; if (p.phone != null) o.phone = p.phone; }
         if (!o.shareId && p.shareId) o.shareId = p.shareId;
       });
       return [...m.values()];
@@ -285,16 +301,16 @@ const Cloud = (() => {
   }
   async function push() {
     if (!docRef) return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) { dirty = true; setStatus('offline'); return; }
+    if (fullRunning) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) { dirty = true; return; }
+    fullRunning = true; clearTimeout(fullT);
     try {
       const snapData = Store.getData();
       const json = JSON.stringify(snapData);
+      const pushedMap = idMapOf(snapData), pushedMeta = metaSig();
+      const pushedDelSet = new Set(Object.keys(snapData.deletedIds || {}));
       // JIS data ko abhi bhej rahe hain, USI ke ids ko "pushed" mark karo — await ke
       // DAURAN agar nayi entry add ho jaye, wo agle delta me jaye (cloud se na chhoote).
-      const pushedIds = new Set();
-      const addIds = list => (list || []).forEach(p => { (p.txns || []).forEach(t => pushedIds.add(t.id)); (p.quotes || []).forEach(q => pushedIds.add(q.id)); });
-      addIds(snapData.customers); addIds(snapData.suppliers);
-      const pushedDel = JSON.stringify(snapData.deletedIds || {});
       const doc = { updatedAt: new Date().toISOString() };
       const r = getResetMarker(); if (r) doc.fullReset = r; // marker barqarar rakho
       // FULL backup SEEDHA server par (shareDb = persistence OFF). db (persistence ON)
@@ -335,51 +351,94 @@ const Cloud = (() => {
         if (ds.exists) {
           try {
             const p = JSON.parse(ds.data().d || '{}');
-            const ids = remoteIds({ customers: p.c, suppliers: p.s });
-            if (ids.some(id => !pushedIds.has(id))) { clearDelta = false; extraDelta = ds.data(); }
+            // delta sirf tab khaali karo jab us ki har entry (isi ya naye version me) is backup me ho,
+            // ya wo delete ho chuki ho
+            const dead = snapData.deletedIds || {};
+            const miss = (p.c || []).concat(p.s || []).some(x => (!dead[x.id] && !covered(pushedMap, 'P:' + x.id, x.m)) ||
+              (x.txns || []).some(t => !dead[t.id] && !covered(pushedMap, t.id, t.m)) || (x.quotes || []).some(q => !dead[q.id] && !covered(pushedMap, q.id, q.m)));
+            const missDel = Object.keys(p.del || {}).some(k => !pushedDelSet.has(k));
+            if (miss || missDel) { clearDelta = false; extraDelta = ds.data(); }
           } catch (e) {}
         }
         for (let i = 0; i < parts.length; i++) tx.set(wcol.doc(curSyncId + '_c' + i), { part: parts[i] });
         tx.set(mainRef, doc);
-        if (clearDelta) tx.set(dRef, { d: JSON.stringify({ v: 1, c: [], s: [], del: snapData.deletedIds || {} }), updatedAt: new Date().toISOString() });
+        if (clearDelta) tx.set(dRef, { d: JSON.stringify({ v: 1, c: [], s: [], del: {} }), updatedAt: new Date().toISOString() });
       });
       if (stale) {
         // cloud par naya version hai — pehle use mila lo, phir dobara (zyada se zyada 3 dafa)
         staleTries++;
         const ok = await pull(stale);
         baseRev = stale.rev || stale.updatedAt || '';
-        if (staleTries <= 3) return push();
+        if (staleTries <= 3) { fullRunning = false; return push(); }
         if (!ok) throw new Error('stale base');
       }
       staleTries = 0; baseRev = rev;
-      dirty = false; clearTimeout(retryT);
-      fullPushedIds = pushedIds; lastDelStr = pushedDel; // JO bheja wahi base (race-safe)
-      try { localStorage.setItem(PSIG, pushedSig); } catch (e) {}
+      dirty = false; clearTimeout(retryT); fullFails = 0; fullDeferSince = 0;
+      fullPushed = pushedMap; baseDel = pushedDelSet; lastDeltaJson = ''; // JO bheja wahi base (race-safe)
+      try { localStorage.setItem(PSIG, pushedSig); localStorage.setItem(LFKEY, String(Date.now())); localStorage.setItem(MKEY, pushedMeta); } catch (e) {}
+      fullRunning = false;
       if (extraDelta) pullDelta(extraDelta); // doosre phone ki delta entries bhi le lo
-      // agar upload ke doran koi nayi entry aayi thi (jo bheji nahi gayi), foran delta bhej do
-      if (dataSig() !== localStorage.getItem(PSIG)) schedulePush();
-      setStatus('saved');
+      // upload ke doran koi nayi entry aayi thi (jo bheji nahi gayi) -> delta me bhej do
+      clearTimeout(deltaT); deltaT = setTimeout(pushDelta, 200); planFull();
     } catch (e) {
-      console.warn('push', e); dirty = true; setStatus('error');
-      clearTimeout(retryT); retryT = setTimeout(push, 8000); // khud dobara koshish
+      // poora backup fail: entries delta me pehle hi mehfooz hain, is liye warning nahi —
+      // bas thori der baad khud dobara (30s, 1m, 2m … 10m), har 8s par 7MB dobara nahi banate
+      console.warn('push', e); dirty = true; fullRunning = false; fullFails++;
+      clearTimeout(retryT); retryT = setTimeout(tryFull, Math.min(600000, 30000 * Math.pow(2, Math.min(fullFails, 6) - 1)));
     }
   }
-  // Har change par: pehle FORAN chhota delta bhejo, bara snapshot thori der baad background me
+  // Har change par: FORAN chhota delta. Poora backup sirf zaroorat par (planFull).
   function schedulePush() {
     if (!syncOn) return;
     dirty = true; setStatus('pending');
-    clearTimeout(deltaT); deltaT = setTimeout(pushDelta, 150);   // fast: sirf changes (slow net par bhi foran)
-    clearTimeout(fullT); fullT = setTimeout(push, 12000);        // slow: poora snapshot
+    clearTimeout(deltaT); deltaT = setTimeout(pushDelta, 150);
+    planFull();
   }
-  function retry() { clearTimeout(retryT); return push(); }
+  function lastFullAt() { try { return Number(localStorage.getItem(LFKEY)) || 0; } catch (e) { return 0; } }
+  function planFull() {
+    clearTimeout(fullT);
+    if (!syncOn || fullRunning) return;
+    const pl = buildDelta();
+    let meta = false; try { meta = metaSig() !== (localStorage.getItem(MKEY) || ''); } catch (e) {}
+    if (deltaEmpty(pl) && !meta) return;                    // cloud base bilkul barabar hai
+    const n = deltaCount(pl);
+    let wait;
+    if (meta) wait = 15000;                                 // settings badli — jaldi
+    else if (n >= FULL_AFTER_N || lastDeltaJson.length > DELTA_MAX_BYTES) wait = 30000; // delta bara ho gaya
+    else wait = Math.max(90000, FULL_MAX_AGE - (Date.now() - lastFullAt()));          // warna ghante me aik dafa
+    fullT = setTimeout(tryFull, wait);
+  }
+  function tryFull() {
+    if (!syncOn || fullRunning) return;
+    // jab tak customer LINKS update ho rahe hon, bara upload rok do (links pehle) — max 10 min
+    let busy = false; try { busy = !!(busyFn && busyFn()); } catch (e) {}
+    if (busy) {
+      if (!fullDeferSince) fullDeferSince = Date.now();
+      if (Date.now() - fullDeferSince < 600000) { clearTimeout(fullT); fullT = setTimeout(tryFull, 20000); return; }
+    }
+    fullDeferSince = 0;
+    push();
+  }
+  // bar par tap / manual retry: delta foran dobara, poora backup apne waqt par
+  function retry() { clearTimeout(deltaRetryT); deltaFails = 0; return pushDelta(true).then(planFull); }
   // Receiver: chhota delta aaya to foran mila do (mergeRemote union+tombstone safe hai)
-  function pullDelta(dd) {
+  function pullDelta(dd, live) {
     if (!dd || !dd.d) return;
     let p; try { p = JSON.parse(dd.d); } catch (e) { return; }
     if (!p) return;
     const rd = { customers: p.c || [], suppliers: p.s || [], items: [], deletedIds: p.del || {}, updatedAt: 0 };
     let changed = false; try { changed = Store.mergeRemote(rd); } catch (e) { return; }
     if (changed && onRemote) onRemote(); // sirf UI update — receiver dobara push na kare (loop se bacho)
+    // SELF-HEAL: meri koi unpushed entry/delete cloud ke delta me nahi (kisi ne overwrite kar
+    // diya)? -> apna delta dobara mila do
+    if (live && syncOn && !deltaBusy) {
+      try {
+        const mine = buildDelta(); const mp = idMapOf({ customers: p.c, suppliers: p.s }); const rdel = p.del || {};
+        const miss = mine.c.concat(mine.s).some(x => x.txns.some(t => !covered(mp, t.id, t.m)) || x.quotes.some(q => !covered(mp, q.id, q.m))) ||
+          Object.keys(mine.del).some(k => !(k in rdel));
+        if (miss) { clearTimeout(deltaT); deltaT = setTimeout(() => pushDelta(true), 1500); }
+      } catch (e) {}
+    }
   }
   async function startSync(syncId) {
     curSyncId = String(syncId).trim();
@@ -396,9 +455,9 @@ const Cloud = (() => {
     } else { await push(); }
     // koi pending delta (jo abhi main doc me na aaya ho) foran mila lo
     try { const ds = await deltaRef.get(); if (ds.exists) pullDelta(ds.data()); } catch (e) {}
-    if (fullPushedIds.size === 0) markAllPushed(); // fallback agar base set na hua
+    if (fullPushed.size === 0) markAllPushed(); // fallback agar base set na hua
     unsub = docRef.onSnapshot(s => { if (s.exists) pull(s.data()); }, e => console.warn('sub', e));
-    deltaUnsub = deltaRef.onSnapshot(s => { if (s.exists) pullDelta(s.data()); }, e => console.warn('dsub', e));
+    deltaUnsub = deltaRef.onSnapshot(s => { if (s.exists && !s.metadata.hasPendingWrites) pullDelta(s.data(), !s.metadata.fromCache); }, e => console.warn('dsub', e));
     // INBOX: n8n (ya koi automation) yahan seedhi plain-JSON entry daal sakta hai — app khud
     // usko sahi customer me daal deti hai. subcollection: khatas/{syncId}/inbox
     inboxRef = docRef.collection('inbox');
@@ -431,7 +490,13 @@ const Cloud = (() => {
       window.addEventListener('online', () => { if (docRef) refresh().then(pushIfNeeded); });
       window.addEventListener('offline', () => setStatus('offline'));
       // App wapis khulte/foreground aate hi: FORAN taza data lo aur local unpushed changes bhej do
-      const onResume = () => { if (!docRef) return; if (typeof document !== 'undefined' && document.hidden) return; refresh().then(pushIfNeeded); };
+      // focus + visibilitychange dono aik saath aate hain — 4s me aik hi dafa
+      let lastResume = 0;
+      const onResume = () => {
+        if (!docRef) return; if (typeof document !== 'undefined' && document.hidden) return;
+        const now = Date.now(); if (now - lastResume < 4000) return; lastResume = now;
+        refresh().then(pushIfNeeded);
+      };
       if (typeof document !== 'undefined') document.addEventListener('visibilitychange', () => {
         // App band/background hote hi: abhi ka chhota delta FORAN bhej do (taake aakhri
         // entry band karne se pehle mehfooz ho jaye — bara snapshot ka intezaar na ho).
@@ -458,21 +523,53 @@ const Cloud = (() => {
   }
 
   /* ---- live share links ---- */
-  async function publishShare(token, data, ver) {
+  // SEEDHA (REST) likhna: aik hi HTTP request, na SDK ka stream na pehle padhna — sab se tez.
+  // keepalive: app background me chali jaye (WhatsApp khul jaye) to bhi request poori ho.
+  async function restSetShare(token, body) {
+    const cfg = getActiveConfig();
+    const u = firebase.auth().currentUser;
+    if (!cfg || !cfg.projectId || !u) throw new Error('no-rest');
+    const idt = await u.getIdToken();
+    const D = 'projects/' + cfg.projectId + '/databases/(default)/documents';
+    const fields = { data: { stringValue: body.data }, updatedAt: { stringValue: body.updatedAt } };
+    if (body.ver != null) fields.ver = { integerValue: String(Math.round(body.ver)) };
+    const payload = JSON.stringify({ writes: [{ update: { name: D + '/share/' + token, fields } }] });
+    const go = async keep => {
+      const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 20000);
+      try {
+        const res = await fetch('https://firestore.googleapis.com/v1/' + D + ':commit', {
+          method: 'POST', signal: ctl.signal, keepalive: keep,
+          headers: { 'Authorization': 'Bearer ' + idt, 'Content-Type': 'application/json' }, body: payload });
+        if (!res.ok) throw new Error('rest ' + res.status);
+      } finally { clearTimeout(t); }
+    };
+    if (payload.length < 50000) { try { await go(true); return; } catch (e) { if (e && e.name === 'AbortError') throw e; } }
+    await go(false);
+  }
+  const stripGen = str => String(str || '').replace(/"g":"[^"]*"/, '');
+  // opts.fast = is phone par abhi tabdeeli hui (ye data taaza hai) -> bina padhe seedha likho.
+  // warna VERSION GUARD: link par naya version ho to purane se overwrite na karo.
+  async function publishShare(token, data, ver, opts) {
     if (!ready || !token) return false;
     const sdb = shareDb || db; if (!sdb) return false;   // shareDb: persistence-off -> seedha server
     // JSON string me store karo — Firestore nested arrays (txn payload) ko allow nahi karta.
     const body = { data: JSON.stringify(data), updatedAt: new Date().toISOString() };
+    if (ver != null) body.ver = ver;
     try {
+      if (opts && opts.fast) {
+        try { await restSetShare(token, body); return true; }
+        catch (e) { console.warn('rest share', e); }
+        await sdb.collection('share').doc(token).set(body); return true;
+      }
       if (ver == null) { await sdb.collection('share').doc(token).set(body); return true; }
-      // VERSION GUARD: link par jo version pehle se hai agar wo is phone ke data se NAYA hai
-      // (doosre phone ne taaza data se bana diya), to purane data se overwrite NA karo.
-      body.ver = ver;
       const ref = sdb.collection('share').doc(token);
       await sdb.runTransaction(async tx => {
         const cur = await tx.get(ref);
-        const cv = cur.exists ? Number(cur.data().ver || 0) : 0;
-        if (cv > ver) return;            // link pehle se naya hai — chhor do
+        if (cur.exists) {
+          const cd = cur.data(); const cv = Number(cd.ver || 0);
+          if (cv > ver) return;                                        // link pehle se naya hai — chhor do
+          if (cv === ver && stripGen(cd.data) === stripGen(body.data)) return; // bilkul yehi data pehle se hai
+        }
         tx.set(ref, body);
       });
       return true;
@@ -578,6 +675,7 @@ const Cloud = (() => {
 
   return { init, isReady: () => ready, isSyncOn: () => syncOn, publishShare, fetchShare, testConnect, importFromGz, forceResetAll,
     getStatus: () => ({ state: status, dirty }), onStatus: cb => { onStatusCb = cb; }, retry, refresh,
+    setBusy: fn => { busyFn = fn; },
     onInbox, inboxDone, inboxPending, onCash, getCash, addCash, deleteCash,
     onOghi, getOghi, oghiAddCust, oghiUpdateCust, oghiDeleteCust, oghiSetPay, oghiDeletePay, oghiSetDriver };
 })();
